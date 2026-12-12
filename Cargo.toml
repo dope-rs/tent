@@ -2,10 +2,12 @@
 members = ["codegen"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 repository = "https://github.com/dope-rs/tent"
+
+[workspace.lints]
 
 [package]
 name = "tent"
@@ -15,10 +17,12 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Lightweight HTML/CSS template engine"
 license = "MIT"
-readme = "README.md"
+
+[lints]
+workspace = true
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
-tent_codegen = { path = "codegen", version = "=0.3.0" }
+tent_codegen = { path = "codegen", version = "=0.4.0" }

@@ -1,225 +1,186 @@
-//! Tent is a lightweight HTML/CSS template engine driven by compile-time macros
-//! such as [`html!`]. Templates use significant indentation for nesting; quoted
-//! strings are literal text, `(expr)` interpolates an expression (HTML-escaped by
-//! default), and `!{expr}` interpolates raw, unescaped markup. Control-flow lines
-//! begin with `-`: `- for x in iter`, `- if cond`, and `- else`.
-//!
-//! ```text
-//! ul
-//!   - for f in fortunes
-//!     li (f.message)
-//! ```
-pub use tent_codegen::{
-    css, css_body, html, html_body, html_into, load_css, load_css_body, load_html, load_html_body,
-};
+//! Tent is a lightweight HTML/CSS template engine driven by compile-time macros such as [`html!`].
+//! Templates use significant indentation for nesting; quoted strings are literal text, `(expr)`
+//! interpolates an expression (HTML-escaped by default), and `!{expr}` interpolates raw, unescaped markup.
 
-enum Segment {
-    Static(&'static str),
-    Owned(String),
-}
+use core::fmt::NumBuffer;
+use std::{borrow::Cow, collections::TryReserveError};
 
-pub struct Body {
-    len: usize,
-    segments: Vec<Segment>,
-}
+/// Control-flow lines begin with `-`: `- for x in iter`, `- if cond`, and `- else`.
+///
+/// ```text
+/// ul
+///   - for f in fortunes
+///     li (f.message)
+/// ```
+pub use tent_codegen::html;
+pub use tent_codegen::{css, html_into, load_css, load_html};
 
-impl Body {
-    pub fn with_capacity(parts: usize) -> Self {
-        Self {
-            len: 0,
-            segments: Vec::with_capacity(parts),
-        }
-    }
+mod escape;
+mod prefix;
+mod sealed;
+#[doc(hidden)]
+pub use prefix::Prefix;
+#[doc(hidden)]
+pub use sealed::run::Run;
 
-    pub fn from_static(text: &'static str) -> Self {
-        Self {
-            len: text.len(),
-            segments: vec![Segment::Static(text)],
-        }
-    }
+pub struct Literal<'a, const N: usize>(&'a [u8; N]);
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn finish(self) -> String {
-        let mut out = String::with_capacity(self.len);
-        for segment in self.segments {
-            match segment {
-                Segment::Static(text) => out.push_str(text),
-                Segment::Owned(text) => out.push_str(&text),
-            }
-        }
-        out
+impl<'a, const N: usize> Literal<'a, N> {
+    pub fn as_bytes(&self) -> &'a [u8; N] {
+        self.0
     }
 }
 
 pub trait Sink {
-    fn put_static(&mut self, text: &'static str);
-    fn put_owned(&mut self, text: &str);
+    type Error;
+
+    const COUNT: bool = false;
+
+    fn put(&mut self, text: &str) -> Result<(), Self::Error>;
+
+    fn put_entity<const N: usize>(
+        &mut self,
+        prefix: &str,
+        literal: Literal<'_, N>,
+    ) -> Result<(), Self::Error>;
+
+    fn put_escaped<const ATTRIBUTE: bool>(&mut self, text: &str) -> Result<(), Self::Error> {
+        if Self::COUNT {
+            self.put(text)?;
+        }
+        escape::write::<ATTRIBUTE, _>(text, self)
+    }
+
+    fn put_i32(&mut self, value: i32) -> Result<(), Self::Error> {
+        self.put(value.format_into(&mut NumBuffer::new()))
+    }
 }
 
 impl Sink for String {
-    #[inline]
-    fn put_static(&mut self, text: &'static str) {
-        self.push_str(text);
+    type Error = TryReserveError;
+
+    fn put(&mut self, text: &str) -> Result<(), Self::Error> {
+        sealed::append::<false, 0>(self, text, Literal(&[]), 0)
     }
 
-    #[inline]
-    fn put_owned(&mut self, text: &str) {
-        self.push_str(text);
-    }
-}
-
-impl Sink for Body {
-    fn put_static(&mut self, text: &'static str) {
-        self.len += text.len();
-        self.segments.push(Segment::Static(text));
-    }
-
-    fn put_owned(&mut self, text: &str) {
-        self.len += text.len();
-        self.segments.push(Segment::Owned(text.to_owned()));
+    fn put_entity<const N: usize>(
+        &mut self,
+        prefix: &str,
+        literal: Literal<'_, N>,
+    ) -> Result<(), Self::Error> {
+        sealed::append::<false, N>(self, prefix, literal, 0)
     }
 }
 
 pub trait Html {
-    fn escaped<S: Sink>(&self, out: &mut S);
-    fn raw<S: Sink>(&self, out: &mut S) {
-        self.escaped(out);
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error>;
+    fn try_raw<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        self.try_escaped::<true, _>(out)
     }
 }
 
 impl Html for str {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        let bytes = self.as_bytes();
-        let mut start = 0;
-        let mut idx = 0;
-        while idx < bytes.len() {
-            let replacement = match bytes[idx] {
-                b'&' => "&amp;",
-                b'<' => "&lt;",
-                b'>' => "&gt;",
-                b'"' => "&quot;",
-                b'\'' => "&#x27;",
-                _ => {
-                    idx += 1;
-                    continue;
-                }
-            };
-            if start < idx {
-                out.put_owned(unsafe { self.get_unchecked(start..idx) });
-            }
-            out.put_static(replacement);
-            idx += 1;
-            start = idx;
-        }
-        if start < self.len() {
-            out.put_owned(unsafe { self.get_unchecked(start..) });
-        }
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put_escaped::<ATTRIBUTE>(self)
     }
 
-    fn raw<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self);
+    fn try_raw<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self)
     }
 }
 
 impl Html for String {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        self.as_str().escaped(out);
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        self.as_str().try_escaped::<ATTRIBUTE, _>(out)
     }
 
-    fn raw<S: Sink>(&self, out: &mut S) {
-        self.as_str().raw(out);
+    fn try_raw<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        self.as_str().try_raw(out)
     }
 }
 
-impl Html for std::borrow::Cow<'_, str> {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        self.as_ref().escaped(out);
+impl Html for Cow<'_, str> {
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        self.as_ref().try_escaped::<ATTRIBUTE, _>(out)
     }
 
-    fn raw<S: Sink>(&self, out: &mut S) {
-        self.as_ref().raw(out);
+    fn try_raw<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        self.as_ref().try_raw(out)
     }
 }
 
 impl<T: Html + ?Sized> Html for &T {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        (*self).escaped(out);
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        (*self).try_escaped::<ATTRIBUTE, _>(out)
     }
 
-    fn raw<S: Sink>(&self, out: &mut S) {
-        (*self).raw(out);
+    fn try_raw<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        (*self).try_raw(out)
     }
 }
 
 impl Html for bool {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_static(if *self { "true" } else { "false" });
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(if *self { "true" } else { "false" })
     }
 }
 
 impl Html for u8 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for u16 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for u32 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for u64 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for usize {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for i8 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for i16 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for i32 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put_i32(*self)
     }
 }
 
 impl Html for i64 {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }
 
 impl Html for isize {
-    fn escaped<S: Sink>(&self, out: &mut S) {
-        out.put_owned(self.format_into(&mut core::fmt::NumBuffer::new()));
+    fn try_escaped<const ATTRIBUTE: bool, S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        out.put(self.format_into(&mut NumBuffer::new()))
     }
 }

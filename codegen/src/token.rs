@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 use proc_macro2::{Group, Literal, TokenStream, TokenTree};
 
 pub(super) enum Token {
@@ -20,9 +18,9 @@ impl Token {
         }
     }
 
-    pub(super) fn describe(&self) -> String {
+    pub(super) fn describe(self) -> String {
         match self {
-            Self::Ident(text) => text.clone(),
+            Self::Ident(text) => text,
             Self::Literal(literal) => literal.to_string(),
             Self::Group(group) => group.to_string(),
             Self::RawGroup(tokens) => tokens.to_string(),
@@ -37,29 +35,26 @@ pub(super) struct Line<'a> {
     pub(super) text: &'a str,
 }
 
-pub(super) struct Source;
-
-impl Source {
-    pub(super) fn lines(input: &str) -> impl Iterator<Item = Line<'_>> {
-        input.lines().enumerate().filter_map(|(idx, raw)| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('/') {
-                return None;
-            }
-            Some(Line {
-                num: idx + 1,
-                level: raw.find(|c: char| !c.is_whitespace()).unwrap_or(0),
-                text: raw,
-            })
+pub(super) fn lines(input: &str) -> impl Iterator<Item = Line<'_>> {
+    input.lines().enumerate().filter_map(|(idx, raw)| {
+        let text = raw.trim_start();
+        if text.is_empty() || text.starts_with('/') {
+            return None;
+        }
+        Some(Line {
+            num: idx + 1,
+            level: raw.len() - text.len(),
+            text: text.trim_end(),
         })
-    }
+    })
+}
 
-    pub(super) fn tokenize(text: &str) -> Result<Vec<Token>, String> {
-        let stream = proc_macro::TokenStream::from_str(text)
-            .map_err(|e| format!("failed to tokenize: {e}"))?;
-        Ok(TokenStream::from(stream)
-            .into_iter()
-            .map(Token::from_tree)
-            .collect())
-    }
+pub(super) fn parse(text: &str) -> Result<Vec<Token>, String> {
+    let stream = text
+        .parse::<proc_macro::TokenStream>()
+        .map_err(|e| format!("failed to tokenize: {e}"))?;
+    Ok(TokenStream::from(stream)
+        .into_iter()
+        .map(Token::from_tree)
+        .collect())
 }

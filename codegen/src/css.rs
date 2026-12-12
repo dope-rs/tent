@@ -1,107 +1,90 @@
+use std::borrow::Cow;
+use std::cmp::Reverse;
+
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 
 use crate::Language;
 use crate::indent::IndentNode;
-use crate::source::{Source, Token};
-use crate::text::Text;
+use crate::text;
+use crate::token::{self, Token};
 
 pub(super) enum Item {
-    Node { name: String, children: Vec<Self> },
-    Declaration { property: String, value: String },
+    Node {
+        names: Vec<String>,
+        children: Vec<Self>,
+    },
+    Declaration {
+        property: String,
+        value: String,
+    },
 }
 
 impl Item {
-    fn join_name(namespace: &str, name: &str) -> String {
-        if name.contains(',') {
-            name.split(',')
-                .map(|part| {
-                    let part = part.trim();
-                    match part.strip_prefix('&') {
-                        Some(rest) => format!("{namespace}{rest}"),
-                        None => format!("{namespace} {part}"),
+    fn scope(parents: &[String], names: Vec<String>) -> Vec<String> {
+        if parents.is_empty() {
+            return names;
+        }
+        let mut scoped = Vec::new();
+        for parent in parents {
+            for name in &names {
+                let mut selector = String::with_capacity(parent.len() + name.len() + 1);
+                selector.push_str(parent);
+                if let Some(rest) = name.strip_prefix('&') {
+                    selector.push_str(rest);
+                } else {
+                    selector.push(' ');
+                    selector.push_str(name);
+                }
+                scoped.push(selector);
+            }
+        }
+        scoped
+    }
+
+    fn open(names: &[String], out: &mut String) {
+        for (index, name) in names.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+        out.push_str(" {");
+    }
+
+    fn render(items: Vec<Self>, parents: &[String], out: &mut String) -> Result<(), String> {
+        let mut decls = Vec::new();
+        for item in items {
+            match item {
+                Self::Node { names, children } => {
+                    if children.is_empty() {
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            match name.strip_prefix('&') {
-                Some(rest) => format!("{namespace}{rest}"),
-                None => format!("{namespace} {name}"),
+                    if names.first().is_some_and(|name| name.starts_with("@media")) {
+                        Self::open(&names, out);
+                        Self::render(children, parents, out)?;
+                        out.push('}');
+                    } else {
+                        Self::render(children, &Self::scope(parents, names), out)?;
+                    }
+                }
+                Self::Declaration { property, value } => decls.push((property, value)),
             }
         }
-    }
-
-    fn flatten(self, namespace: Option<String>) -> (Option<Self>, Vec<Self>) {
-        let Self::Node { name, children } = self else {
-            return (Some(self), Vec::new());
-        };
-
-        if let Some(parent) = namespace.as_ref().filter(|_| name.starts_with("@media")) {
-            let mut declarations = Vec::new();
-            let mut nodes = Vec::new();
-            for child in children {
-                let (declaration, mut child_nodes) = child.flatten(Some(parent.clone()));
-                if let Some(declaration) = declaration {
-                    declarations.push(declaration);
-                }
-                nodes.append(&mut child_nodes);
+        if !decls.is_empty() {
+            if parents.is_empty() {
+                return Err("CSS: top-level declaration".to_string());
             }
-            if !declarations.is_empty() {
-                nodes.push(Self::Node {
-                    name: parent.clone(),
-                    children: declarations,
-                });
-            }
-            return (
-                None,
-                vec![Self::Node {
-                    name,
-                    children: nodes,
-                }],
-            );
-        }
-
-        let scoped = match &namespace {
-            Some(namespace) => Self::join_name(namespace, &name),
-            None => name,
-        };
-        let mut declarations = Vec::new();
-        let mut nodes = Vec::new();
-        for child in children {
-            let (declaration, mut child_nodes) = child.flatten(Some(scoped.clone()));
-            if let Some(declaration) = declaration {
-                declarations.push(declaration);
-            }
-            nodes.append(&mut child_nodes);
-        }
-        nodes.push(Self::Node {
-            name: scoped,
-            children: declarations,
-        });
-        (None, nodes)
-    }
-
-    fn render(&self, out: &mut String) {
-        match self {
-            Self::Node { name, children } => {
-                if children.is_empty() {
-                    return;
-                }
-                out.push_str(name);
-                out.push_str(" {");
-                for child in children {
-                    child.render(out);
-                }
-                out.push('}');
-            }
-            Self::Declaration { property, value } => {
-                out.push_str(property);
+            Self::open(parents, out);
+            for (property, value) in decls {
+                out.push_str(&property);
                 out.push_str(": ");
-                out.push_str(value);
+                out.push_str(&value);
                 out.push(';');
             }
+            out.push('}');
         }
+        Ok(())
     }
 }
 
@@ -117,8 +100,8 @@ impl IndentNode for Node {
         self.level
     }
 
-    fn into_output(self) -> Item {
-        self.item
+    fn try_finish(siblings: Vec<Self>) -> Result<Vec<Item>, String> {
+        Ok(siblings.into_iter().rev().map(|node| node.item).collect())
     }
 
     fn try_adopt(&mut self, children: Vec<Item>) -> Result<(), String> {
@@ -140,15 +123,16 @@ enum State {
     Selector(String),
     Accumulated(String),
     Punctuated(String),
-    DeclarationValue(String),
+    Value(String),
     Done(Item),
 }
 
 impl Node {
     fn parse(level: usize, tokens: Vec<Token>) -> Result<Self, String> {
         let quoted = |literal: Literal| {
-            Text::unquote(&literal).ok_or_else(|| format!("CSS: unexpected `{literal}`"))
+            text::unquote(&literal).ok_or_else(|| format!("CSS: unexpected `{literal}`"))
         };
+        let mut names = Vec::new();
         let mut state = State::StandBy;
         for token in tokens {
             state = match (state, token) {
@@ -158,24 +142,22 @@ impl Node {
                     State::Punctuated(p.to_string())
                 }
                 (State::Prefix(prefix), Token::Ident(ident)) => {
-                    State::Selector(format!("{prefix}{}", Text::camel_to_dashed(&ident)))
+                    State::Selector(format!("{prefix}{}", text::dashed(&ident)))
                 }
                 (State::Selector(sel), Token::Punct('.')) => State::Punctuated(format!("{sel} .")),
-                (State::Selector(sel), Token::Punct(',')) => State::Punctuated(format!("{sel}, ")),
-                (State::Selector(sel), Token::Punct(':')) => State::DeclarationValue(sel),
-                (State::DeclarationValue(property), Token::Literal(value)) => {
-                    State::Done(Item::Declaration {
-                        property: Text::camel_to_dashed(&property),
-                        value: quoted(value)?,
-                    })
+                (State::Selector(name) | State::Accumulated(name), Token::Punct(',')) => {
+                    names.push(name);
+                    State::Punctuated(String::new())
                 }
+                (State::Selector(sel), Token::Punct(':')) => State::Value(sel),
+                (State::Value(property), Token::Literal(value)) => State::Done(Item::Declaration {
+                    property: text::dashed(&property),
+                    value: quoted(value)?,
+                }),
                 (State::Selector(prev), Token::Literal(lit)) => {
                     State::Accumulated(format!("{prev} {}", quoted(lit)?))
                 }
-                (State::Selector(prev), Token::Ident(ident)) => {
-                    State::Accumulated(format!("{prev} {ident}"))
-                }
-                (State::Accumulated(prev), Token::Ident(ident)) => {
+                (State::Selector(prev) | State::Accumulated(prev), Token::Ident(ident)) => {
                     State::Accumulated(format!("{prev} {ident}"))
                 }
                 (State::Punctuated(prev), Token::Ident(ident)) => {
@@ -183,9 +165,6 @@ impl Node {
                 }
                 (State::Accumulated(prev), Token::Punct('-')) => {
                     State::Punctuated(format!("{prev}-"))
-                }
-                (State::Accumulated(prev), Token::Punct(',')) => {
-                    State::Punctuated(format!("{prev}, "))
                 }
                 (State::Accumulated(prev), Token::Punct(p)) => {
                     State::Punctuated(format!("{prev} {p}"))
@@ -206,10 +185,13 @@ impl Node {
 
         let item = match state {
             State::Done(item) => item,
-            State::Selector(name) | State::Accumulated(name) => Item::Node {
-                name,
-                children: Vec::new(),
-            },
+            State::Selector(name) | State::Accumulated(name) => {
+                names.push(name);
+                Item::Node {
+                    names,
+                    children: Vec::new(),
+                }
+            }
             _ => return Err("CSS: incomplete line".to_string()),
         };
         Ok(Self { level, item })
@@ -218,67 +200,53 @@ impl Node {
 
 pub(super) struct Css;
 
-impl Css {
-    fn render(roots: Vec<Item>) -> Result<String, String> {
-        let mut flat = Vec::new();
-        for item in roots {
-            let (declaration, mut nodes) = item.flatten(None);
-            if declaration.is_some() {
-                return Err("CSS: top-level declaration".to_string());
-            }
-            flat.append(&mut nodes);
-        }
-        let mut css = String::new();
-        for item in &flat {
-            item.render(&mut css);
-        }
-        Ok(css)
-    }
-}
-
 impl Language for Css {
     type Line = Node;
     type Tree = Item;
 
     fn parse(input: &str) -> Result<Vec<Node>, String> {
-        let mut vars: Vec<(String, String)> = Vec::new();
-        let mut content: Vec<(usize, usize, String)> = Vec::new();
-        for line in Source::lines(input) {
-            let trimmed = line.text.trim();
-            if let Some(rest) = trimmed.strip_prefix('$')
-                && let Some(colon) = rest.find(':')
+        let mut vars = Vec::new();
+        let mut content = Vec::new();
+        for line in token::lines(input) {
+            if let Some(rest) = line.text.strip_prefix('$')
+                && let Some((name, value)) = rest.split_once(':')
             {
-                vars.push((
-                    rest[..colon].trim().to_string(),
-                    rest[colon + 1..].trim().to_string(),
-                ));
+                vars.push((format!("${}", name.trim()), value.trim()));
             } else {
-                content.push((line.num, line.level, line.text.to_string()));
+                content.push(line);
             }
         }
-        vars.sort_by_key(|v| std::cmp::Reverse(v.0.len()));
+        vars.sort_by_key(|v| Reverse(v.0.len()));
 
         let mut nodes = Vec::new();
-        for (num, level, mut text) in content {
+        for line in content {
+            let mut text = Cow::Borrowed(line.text);
             for (name, value) in &vars {
-                text = text.replace(&format!("${name}"), value);
+                let Some((head, tail)) = text.split_once(name) else {
+                    continue;
+                };
+                let mut out = String::with_capacity(head.len() + value.len() + tail.len());
+                out.push_str(head);
+                for part in tail.split(name) {
+                    out.push_str(value);
+                    out.push_str(part);
+                }
+                text = Cow::Owned(out);
             }
-            let tokens = Source::tokenize(&text).map_err(|e| format!("CSS line {num}: {e}"))?;
+            let num = line.num;
+            let tokens = token::parse(&text).map_err(|e| format!("CSS line {num}: {e}"))?;
             if tokens.is_empty() {
                 continue;
             }
-            nodes.push(Node::parse(level, tokens).map_err(|e| format!("CSS line {num}: {e}"))?);
+            nodes
+                .push(Node::parse(line.level, tokens).map_err(|e| format!("CSS line {num}: {e}"))?);
         }
         Ok(nodes)
     }
 
     fn emit_markup(roots: Vec<Item>) -> Result<TokenStream, String> {
-        let css = Self::render(roots)?;
+        let mut css = String::new();
+        Item::render(roots, &[], &mut css)?;
         Ok(quote! { #css })
-    }
-
-    fn emit_body(roots: Vec<Item>) -> Result<TokenStream, String> {
-        let css = Self::render(roots)?;
-        Ok(quote! { ::tent::Body::from_static(#css) })
     }
 }
