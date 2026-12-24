@@ -37,15 +37,15 @@ dependencies = [
 
 [[package]]
 name = "tent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "o3",
- "tent_codegen",
+ "tent-gen",
 ]
 
 [[package]]
-name = "tent_codegen"
-version = "0.5.0"
+name = "tent-gen"
+version = "0.5.1"
 dependencies = [
  "proc-macro2",
  "quote",

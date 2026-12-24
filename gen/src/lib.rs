@@ -103,6 +103,7 @@ fn answer(code: syn::Result<proc_macro2::TokenStream>) -> proc_macro::TokenStrea
     code.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
+/// a struct as a page, its fields are the names in the template
 #[proc_macro_derive(Template, attributes(template))]
 pub fn template(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     answer(derive(syn::parse_macro_input!(input as syn::DeriveInput)))

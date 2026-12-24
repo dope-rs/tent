@@ -1,23 +1,123 @@
 //! HTML and CSS templates, turned into code when the program is compiled
 //!
 //! ```
+//! let (name, count) = ("Bergen & Os", 3);
+//! let page = tent::html!(r#"
+//! // a line is an element, and what stands deeper goes into it; this one is for the reader alone
+//! // behind | and a blank the rest of the line is text as it is
+//! | <!DOCTYPE html>
+//! // a name, #id, .class, and attributes: with a text, with a value, alone
+//! section #town .card .wide lang="no" title=(name) hidden
+//!   // "text", (expression) escaped for its place, !{expression} as it is
+//!   p "There are " (count) " ways to " (name) !{"<br>"}
+//!   // no name: a div; dataId: data-id; an address may go on behind its text
+//!   .more dataId=(count)
+//!     a href="/towns/" (count) "more"
+//! "#);
+//! assert_eq!(page, concat!(
+//!     r#"<!DOCTYPE html>"#,
+//!     r#"<section class="card wide" id="town" lang="no" title="Bergen &amp; Os" hidden>"#,
+//!     r#"<p>There are 3 ways to Bergen &amp; Os<br></p>"#,
+//!     r#"<div class="more" data-id="3"><a href="/towns/3">more</a></div>"#,
+//!     r#"</section>"#,
+//! ));
+//! ```
+//!
+//! ```
+//! let towns = [("Oslo", Some(717_710)), ("Os", Some(14_000)), ("Moss", None)];
+//! let page = tent::html!(r#"
+//! // behind - and a blank stands Rust: for, if, else, match, let
+//! - for (name, count) in towns
+//!   - let is_short = name.len() < 3
+//!   li
+//!     - if is_short
+//!       i (name)
+//!     - else
+//!       (name)
+//!     - match count
+//!       - Some(count) if count > 100_000 =>
+//!         b (count)
+//!       - Some(count) =>
+//!         (count)
+//!       - None =>
+//!         "?"
+//! "#);
+//! assert_eq!(page, "<li>Oslo<b>717710</b></li><li><i>Os</i>14000</li><li>Moss?</li>");
+//! ```
+//!
+//! ```
 //! use tent::Template as _;
 //!
+//! // in place of `source` a file: `path = "src/town.tent.html"`, from the folder of Cargo.toml on
 //! #[derive(tent::Template)]
-//! #[template(source = r#"ul .towns
-//!   - for (name, count) in towns
-//!     li (name) ": " (count)"#)]
-//! struct Towns {
-//!     towns: Vec<(&'static str, u32)>,
+//! #[template(source = r#"li (name) ": " (count)"#)]
+//! struct Town {
+//!     name: &'static str,
+//!     count: u32,
 //! }
 //!
+//! #[derive(tent::Template)]
+//! #[template(source = r#"
+//! ul
+//!   - for town in towns
+//!     // a page in a page
+//!     (town)
+//! "#)]
+//! struct Towns {
+//!     towns: Vec<Town>,
+//! }
+//!
+//! // into a `String` or a `Vec<u8>`
 //! let mut page = String::new();
-//! let towns = vec![("Oslo", 717_710), ("Bergen & Os", 291_940)];
+//! let towns = vec![Town { name: "Oslo", count: 717_710 }, Town { name: "Os", count: 14_000 }];
 //! let Ok(Ok(())) = Towns { towns }.write(&mut page);
-//! assert_eq!(
-//!     page,
-//!     r#"<ul class="towns"><li>Oslo: 717710</li><li>Bergen &amp; Os: 291940</li></ul>"#
-//! );
+//! assert_eq!(page, "<ul><li>Oslo: 717710</li><li>Os: 14000</li></ul>");
+//! ```
+//!
+//! ```
+//! use std::num::ParseIntError;
+//! use tent::Template as _;
+//!
+//! // with an `error` a `?` may stand in the template
+//! #[derive(tent::Template)]
+//! #[template(error = ParseIntError, source = "p (count.parse::<u32>()?)")]
+//! struct Count {
+//!     count: &'static str,
+//! }
+//!
+//! let Ok(done) = Count { count: "many" }.write(&mut String::new());
+//! assert!(done.is_err());
+//! ```
+//!
+//! ```
+//! // http, https, mailto, tel and addresses of the same site stay, any other becomes #
+//! let link = "javascript:alert(1)";
+//! assert_eq!(tent::html!(r#"a href=(link) "go""#), r##"<a href="#">go</a>"##);
+//! ```
+//!
+//! ```compile_fail
+//! // in script, style, srcdoc, onclick and its like a value does not compile: `!{name}` vouches for it
+//! let name = "Os";
+//! tent::html!("button onclick=(name)");
+//! ```
+//!
+//! ```
+//! let sheet = tent::css!(r##"
+//! // a name for a value, and & for the rule above
+//! $blue: "#00f"
+//! .card, .note
+//!   color: $blue
+//!   marginTop: "1px"
+//!   &:hover
+//!     color: "red"
+//!   @media "print"
+//!     display: "none"
+//! "##);
+//! assert_eq!(sheet, concat!(
+//!     ".card:hover, .note:hover {color: red;}",
+//!     "@media print {.card, .note {display: none;}}",
+//!     ".card, .note {color: #00f;margin-top: 1px;}",
+//! ));
 //! ```
 
 use o3::{
@@ -28,7 +128,7 @@ use o3::{
 use std::borrow;
 
 pub use o3::data::bytes::write;
-pub use tent_codegen::{Template, css, html, include_css};
+pub use tent_gen::{Template, css, html, include_css};
 
 mod address;
 

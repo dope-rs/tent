@@ -1,9 +1,9 @@
 [package]
-name = "tent_codegen"
+name = "tent-gen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Procedural macros for tent"
+description = "Macros for templates and styles"
 repository.workspace = true
 license.workspace = true
 exclude.workspace = true
