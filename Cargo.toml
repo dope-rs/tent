@@ -1,0 +1,25 @@
+[workspace]
+members = ["codegen"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/dope-rs/tent"
+license = "MIT"
+exclude = ["/.*", "/README.md", "tests"]
+
+[package]
+name = "tent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Lightweight HTML/CSS template engine"
+readme = false
+repository.workspace = true
+license.workspace = true
+exclude.workspace = true
+
+[dependencies]
+o3 = { path = "../o3", version = "0.70.0" }
+tent_codegen = { path = "codegen", version = "=0.5.0" }
