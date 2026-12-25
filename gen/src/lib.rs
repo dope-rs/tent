@@ -9,12 +9,9 @@
 //!         p "World"
 //! ```
 
-mod css;
 mod html;
+mod reader;
 mod source;
-mod text;
-mod token;
-mod tree;
 
 fn derive(input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     use quote::quote_spanned;
@@ -91,7 +88,7 @@ fn derive(input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 -> ::core::result::Result<::core::result::Result<(), Self::Error>, __W::Error>
             {
                 use ::core::result::Result::{self,Ok,Err};
-                use ::tent::{Template as _, Value as _};
+                use ::tent::{Maybe as _, Template as _, Value as _};
                 #fields
                 #body
             }
@@ -115,23 +112,4 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let source = source::Source::inline(&syn::parse_macro_input!(input as syn::LitStr));
     let page = html::emit(&source.text, html::Mode::Inline);
     answer(source.track(page).map(|page| quote::quote!({ #page })))
-}
-
-/// inline CSS template
-#[proc_macro]
-pub fn css(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let source = source::Source::inline(&syn::parse_macro_input!(input as syn::LitStr));
-    let sheet = css::Css::emit(&source.text);
-    answer(source.track(sheet).map(|sheet| quote::quote!({ #sheet })))
-}
-
-/// CSS template from a file
-#[proc_macro]
-pub fn include_css(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let source = match source::Source::read(&syn::parse_macro_input!(input as syn::LitStr)) {
-        Ok(source) => source,
-        Err(error) => return answer(Err(error)),
-    };
-    let sheet = css::Css::emit(&source.text);
-    answer(source.track(sheet).map(|sheet| quote::quote!({ #sheet })))
 }

@@ -1,5 +1,5 @@
 # Tent
 
-A lightweight HTML/CSS template engine
+A lightweight HTML template engine
 
 inkyu lee, 2020

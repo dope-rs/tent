@@ -1,24 +1,26 @@
-//! HTML and CSS templates, turned into code when the program is compiled
+//! HTML templates, turned into code when the program is compiled
 //!
 //! ```
 //! let (name, count) = ("Bergen & Os", 3);
 //! let page = tent::html!(r#"
 //! // a line is an element, and what stands deeper goes into it; this one is for the reader alone
-//! // behind | and a blank the rest of the line is text as it is
+//! // behind | and a blank the rest of the line is HTML as it is, and two such lines are two lines
 //! | <!DOCTYPE html>
-//! // a name, #id, .class, and attributes: with a text, with a value, alone
-//! section #town .card .wide lang="no" title=(name) hidden
-//!   // "text", (expression) escaped for its place, !{expression} as it is
+//! // names as in HTML, .class and #id for short; without a name it is a div
+//! section.card.wide #town lang="no" title=(name) hidden
+//!   // "text" as it is, (value) escaped for its place, !{html} as it is
 //!   p "There are " (count) " ways to " (name) !{"<br>"}
-//!   // no name: a div; dataId: data-id; an address may go on behind its text
-//!   .more dataId=(count)
-//!     a href="/towns/" (count) "more"
+//!   // name?(value) is there or not: a bool says whether, an Option brings its value
+//!   input checked?(count > 2) value?(None::<u32>)
+//!   // what touches belongs together, a blank parts it
+//!   .more data-id=(count)
+//!     a href="/towns/"(count)"/map" "more"
 //! "#);
 //! assert_eq!(page, concat!(
 //!     r#"<!DOCTYPE html>"#,
 //!     r#"<section class="card wide" id="town" lang="no" title="Bergen &amp; Os" hidden>"#,
-//!     r#"<p>There are 3 ways to Bergen &amp; Os<br></p>"#,
-//!     r#"<div class="more" data-id="3"><a href="/towns/3">more</a></div>"#,
+//!     r#"<p>There are 3 ways to Bergen &amp; Os<br></p><input checked>"#,
+//!     r#"<div class="more" data-id="3"><a href="/towns/3/map">more</a></div>"#,
 //!     r#"</section>"#,
 //! ));
 //! ```
@@ -95,29 +97,25 @@
 //! assert_eq!(tent::html!(r#"a href=(link) "go""#), r##"<a href="#">go</a>"##);
 //! ```
 //!
+//! ```
+//! // a script and a style hold text alone
+//! let page = tent::html!(r#"
+//! script
+//!   | let a = 1 // one
+//!   | let b = 2
+//! "#);
+//! assert_eq!(page, "<script>let a = 1 // one\nlet b = 2</script>");
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // a bool or an Option is no value of an attribute, a browser takes `checked="false"` for checked
+//! tent::html!("input checked=(false)");
+//! ```
+//!
 //! ```compile_fail
 //! // in script, style, srcdoc, onclick and its like a value does not compile: `!{name}` vouches for it
 //! let name = "Os";
 //! tent::html!("button onclick=(name)");
-//! ```
-//!
-//! ```
-//! let sheet = tent::css!(r##"
-//! // a name for a value, and & for the rule above
-//! $blue: "#00f"
-//! .card, .note
-//!   color: $blue
-//!   marginTop: "1px"
-//!   &:hover
-//!     color: "red"
-//!   @media "print"
-//!     display: "none"
-//! "##);
-//! assert_eq!(sheet, concat!(
-//!     ".card:hover, .note:hover {color: red;}",
-//!     "@media print {.card, .note {display: none;}}",
-//!     ".card, .note {color: #00f;margin-top: 1px;}",
-//! ));
 //! ```
 
 use o3::{
@@ -128,7 +126,7 @@ use o3::{
 use std::borrow;
 
 pub use o3::data::bytes::write;
-pub use tent_gen::{Template, css, html, include_css};
+pub use tent_gen::{Template, html};
 
 mod address;
 
@@ -191,6 +189,7 @@ impl<T: Template> Template for Option<T> {
     }
 }
 
+/// a value that is always there: a text or a number
 pub trait Value {
     type Buffer: Default;
     fn view<'a, const SET: u128>(&'a self, buf: &'a mut Self::Buffer) -> impl write::Phrase;
@@ -207,17 +206,85 @@ pub trait Value {
     }
 }
 
-impl<T: Value + ?Sized> Value for &T {
+/// a value that is there or not, `(value)` in a text and `name?(value)` as an attribute
+pub trait Maybe {
+    type Buffer: Default;
+    fn view<'a, const SET: u128>(&'a self, buf: &'a mut Self::Buffer) -> impl write::Phrase;
+
+    /// `bare` alone, or the value behind `open`, or nothing
+    fn stand<'a, const SET: u128>(
+        &'a self,
+        bare: impl write::Phrase,
+        open: impl write::Phrase,
+        buf: &'a mut Self::Buffer,
+    ) -> impl write::Phrase;
+
+    /// for generated code, see [`Template::stitch`]
+    #[inline(always)]
+    fn stitch<'a, const SET: u128, P: write::Phrase, W: write::Scribe, E>(
+        &'a self,
+        prefix: P,
+        _: &mut W,
+        buf: &'a mut Self::Buffer,
+    ) -> Result<Result<impl write::Phrase + use<'a, Self, SET, P, W, E>, E>, W::Error> {
+        Ok(Ok((prefix, self.view::<SET>(buf))))
+    }
+}
+
+/// a word in a text, and as an attribute whether it stands
+impl Maybe for bool {
+    type Buffer = ();
+    fn view<'a, const SET: u128>(&'a self, _: &'a mut ()) -> impl write::Phrase {
+        *self
+    }
+
+    fn stand<'a, const SET: u128>(
+        &'a self,
+        bare: impl write::Phrase,
+        _: impl write::Phrase,
+        _: &'a mut (),
+    ) -> impl write::Phrase {
+        self.then_some(bare)
+    }
+}
+
+impl<T: Maybe + ?Sized> Maybe for &T {
     type Buffer = T::Buffer;
     fn view<'a, const SET: u128>(&'a self, buf: &'a mut Self::Buffer) -> impl write::Phrase {
         (**self).view::<SET>(buf)
     }
+
+    fn stand<'a, const SET: u128>(
+        &'a self,
+        bare: impl write::Phrase,
+        open: impl write::Phrase,
+        buf: &'a mut Self::Buffer,
+    ) -> impl write::Phrase {
+        (**self).stand::<SET>(bare, open, buf)
+    }
 }
 
-impl<T: Value> Value for Option<T> {
+impl<T: Value> Maybe for Option<T> {
     type Buffer = T::Buffer;
     fn view<'a, const SET: u128>(&'a self, buf: &'a mut Self::Buffer) -> impl write::Phrase {
         self.as_ref().map(|value| value.view::<SET>(buf))
+    }
+
+    fn stand<'a, const SET: u128>(
+        &'a self,
+        _: impl write::Phrase,
+        open: impl write::Phrase,
+        buf: &'a mut Self::Buffer,
+    ) -> impl write::Phrase {
+        let value = self.as_ref()?;
+        Some(((open, value.view::<SET>(buf)), "\""))
+    }
+}
+
+impl<T: Value + ?Sized> Value for &T {
+    type Buffer = T::Buffer;
+    fn view<'a, const SET: u128>(&'a self, buf: &'a mut Self::Buffer) -> impl write::Phrase {
+        (**self).view::<SET>(buf)
     }
 }
 
@@ -243,13 +310,6 @@ impl Value for borrow::Cow<'_, str> {
     type Buffer = ();
     fn view<'a, const SET: u128>(&'a self, buf: &'a mut ()) -> impl write::Phrase {
         self.as_ref().view::<SET>(buf)
-    }
-}
-
-impl Value for bool {
-    type Buffer = ();
-    fn view<'a, const SET: u128>(&'a self, _: &'a mut ()) -> impl write::Phrase {
-        *self
     }
 }
 

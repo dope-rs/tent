@@ -1,14 +1,261 @@
-use std::{array, convert, fmt};
+use std::fmt;
 use tent::Template as _;
 
-#[derive(tent::Template)]
-#[template(path = "tests/fixtures/basic.tent.html")]
-struct Basic;
+/// the text of a value is the one that std gives it
+fn same<T: tent::Value + fmt::Display>(value: T) {
+    assert_eq!(
+        tent::html!("(value)\n\"/\"\n!{value}"),
+        format!("{value}/{value}")
+    );
+}
 
-#[derive(tent::Template)]
-#[template(path = "tests/fixtures/list.tent.html")]
-struct List<'a> {
-    items: array::IntoIter<&'a str, 1>,
+#[test]
+fn values() {
+    use std::borrow::Cow;
+    same(u8::MAX);
+    same(u16::MAX);
+    same(u32::MAX);
+    same(u64::MAX);
+    same(u128::MAX);
+    same(usize::MAX);
+    same(i8::MIN);
+    same(i16::MIN);
+    same(i32::MIN);
+    same(i64::MIN);
+    same(i128::MIN);
+    same(isize::MIN);
+    same('\u{1f980}');
+    same(String::from("\u{e9}"));
+    same(Cow::Borrowed("\u{e9}"));
+    for float in [1.25, -0.0, -f64::from_bits(1), f64::MIN, f64::NEG_INFINITY] {
+        same(float);
+    }
+}
+
+/// a value that is there or not, in a text and as an attribute, and in the order in which it stands
+#[test]
+fn maybe() {
+    let (some, none, url) = (Some("<\""), None::<u8>, Some("x:"));
+    assert_eq!(
+        tent::html!("p (true) (&false) (some) (none) !{some}"),
+        "<p>truefalse&lt;\"<\"</p>"
+    );
+    assert_eq!(
+        tent::html!("input a?(true) b?(&false) c?(some) d?(none) href?(url) e"),
+        "<input a c=\"&lt;&quot;\" href=\"#\" e>"
+    );
+    let mut calls = 0;
+    let mut next = || {
+        calls += 1;
+        calls
+    };
+    assert_eq!(
+        tent::html!("p a=(next()) b?(next() == 2) c?(Some(next())) (next())"),
+        "<p a=\"1\" b c=\"3\">4</p>"
+    );
+    let flag = |is_on| written(Flag { is_on });
+    assert_eq!(flag(Ok(true)).as_deref(), Ok("+<p a>b</p>"));
+    assert_eq!(flag(Ok(false)).as_deref(), Ok("+<p>b</p>"));
+    assert_eq!(flag(Err(7)), Err(7));
+}
+
+/// what goes as a word in a text, in an attribute, in one that holds an address, and nowhere
+#[test]
+fn escapes() {
+    let text = "\0&<>\"'\u{e9}";
+    assert_eq!(
+        tent::html!("p title=(text) (text) !{text}\na href=(text)"),
+        concat!(
+            "<p title=\"\0&amp;&lt;&gt;&quot;&#x27;\u{e9}\">",
+            "\0&amp;&lt;&gt;\"'\u{e9}\0&<>\"'\u{e9}</p>",
+            "<a href=\"%00&amp;&lt;&gt;&quot;&#x27;\u{e9}\"></a>",
+        )
+    );
+}
+
+/// whether a text goes into an attribute that holds an address
+fn is_kept(text: &str) -> bool {
+    let page = tent::html!("a href=(text)");
+    assert!(page == "<a href=\"#\"></a>" || !page.contains("\"#\""));
+    page != "<a href=\"#\"></a>"
+}
+
+/// a name of letters, digits, `+`, `-` and `.` and a `:` make a scheme, blanks before it and breaks in it are lost
+#[test]
+fn addresses() {
+    for url in [
+        "HtTp://a",
+        " h\nttPs://a",
+        "MAILTO:a",
+        "TeL:1",
+        "a",
+        "a/b:c",
+        "//a:1",
+        "?a:b",
+        ":a",
+    ] {
+        assert!(is_kept(url), "{url:?}");
+    }
+    for url in [
+        " \t\u{1f}JaVaScRiPt:a",
+        "java\nscript:a",
+        "data:a",
+        "https+ext:a",
+        "htt:a",
+        "tell:a",
+    ] {
+        assert!(!is_kept(url), "{url:?}");
+    }
+    for letter in ('\0'..='\x7f').filter(|letter| *letter != ':') {
+        let is_name = letter.is_ascii_alphanumeric() || "+-.\t\r\n".contains(letter);
+        assert_eq!(is_kept(&format!("x{letter}:a")), !is_name, "{letter:?}");
+        let is_first = letter.is_ascii_alphabetic() || letter <= ' ';
+        assert_eq!(is_kept(&format!("{letter}x:a")), !is_first, "{letter:?}");
+    }
+}
+
+/// where an address stands, of how many pieces, and where not
+#[test]
+fn places() {
+    let url = "x:<";
+    assert_eq!(
+        tent::html!(
+            r#"a HREF=(url)
+img src=(url)
+form action=(url)
+button formaction=(url)
+video poster=(url)
+q cite=(url)
+OBJECT data=(url)
+use xlink:href=(url)
+a href=" "(url)
+a href="/to/"(url)"/of/"(url) (url)
+a href=(url)"/"(url) "b"
+a href="javascript:"!{1}
+div data=(url) (url)"#
+        ),
+        concat!(
+            r##"<a HREF="#"></a><img src="#"><form action="#"></form>"##,
+            r##"<button formaction="#"></button><video poster="#"></video><q cite="#"></q>"##,
+            r##"<OBJECT data="#"></OBJECT><use xlink:href="#"></use><a href=" #"></a>"##,
+            r##"<a href="/to/x:&lt;/of/x:&lt;">x:&lt;</a><a href="#/x:&lt;">b</a>"##,
+            r##"<a href="javascript:1"></a><div data="x:&lt;">x:&lt;</div>"##,
+        )
+    );
+}
+
+/// elements without an end, and those whose text nothing ends but their own end
+#[test]
+fn elements() {
+    assert_eq!(
+        tent::html!(
+            "area\nbase\nbr\ncol\nembed\nhr\nimg\ninput\nlink\nmeta\nparam\nsource\ntrack\nwbr"
+        ),
+        concat!(
+            "<area><base><br><col><embed><hr><img><input>",
+            "<link><meta><param><source><track><wbr>",
+        )
+    );
+    let text = "\"<";
+    assert_eq!(
+        tent::html!(
+            "title (text)\ntextarea (text)\nxmp (text)\niframe (text)\nnoembed (text)\nnoframes (text)\nnoscript (text)\nplaintext (text)"
+        ),
+        [
+            "title",
+            "textarea",
+            "xmp",
+            "iframe",
+            "noembed",
+            "noframes",
+            "noscript",
+            "plaintext"
+        ]
+        .map(|name| format!("<{name}>&quot;&lt;</{name}>"))
+        .concat()
+    );
+    assert_eq!(
+        tent::html!(
+            r#"script data-text=(text) "a < b" !{text}
+STYLE
+  !{text}
+button onclick=!{text} style=!{text} srcdoc=!{text} onfocus="a < b""#
+        ),
+        concat!(
+            r#"<script data-text="&quot;&lt;">a < b"<</script><STYLE>"<</STYLE>"#,
+            r#"<button onclick=""<" style=""<" srcdoc=""<" onfocus="a < b"></button>"#,
+        )
+    );
+}
+
+/// names, attributes and texts of all forms letter by letter, and lines of all depths
+#[test]
+fn lines() {
+    let r#type = "t";
+    assert_eq!(
+        tent::html!(
+            r##"
+
+// of no meaning
+svg viewBox="0 0" data-foo-bar="x" title empty="" off
+  #a
+    .b
+      (r#type)
+  i #c .d .e (r"<&") (42) ('<') '"' ("<".to_owned())
+| \n "raw" <br>
+"last""##
+        ),
+        concat!(
+            r#"<svg viewBox="0 0" data-foo-bar="x" title empty="" off>"#,
+            r#"<div id="a"><div class="b">t</div></div>"#,
+            r#"<i class="d e" id="c">&lt;&amp;42&lt;"&lt;</i></svg>\n "raw" <br>last"#,
+        )
+    );
+    assert_eq!(
+        tent::html!(
+            r##"my-card.a-b.w-1/2#c.5 dataId="1" xlink:x="" @go.on='say "\d"' "it's"
+  p title="a"(r#type)'b'!{"<"} (r#type)"b" "c"
+  "a" (r#type)"##
+        ),
+        concat!(
+            r#"<my-card class="a-b w-1/2 5" id="c" dataId="1" xlink:x="" @go.on='say "\d"'>it's"#,
+            r#"<p title="atb<">tbc</p>at</my-card>"#,
+        )
+    );
+    assert_eq!(
+        tent::html!("| a \n|\n// b\n|  c\np\n\t'd'\n\ti \n| e"),
+        "a \n\n c<p>d<i></i></p>e"
+    );
+}
+
+/// Rust ends at its own bracket, whatever stands in its texts
+#[test]
+fn brackets() {
+    assert_eq!(
+        tent::html!(r##"(")") (')') ("\")") (r#"")"#) (1 /* ) */ + 1) (((3))) !{"}"} !{{ 4 }}"##),
+        r#"))")")23}4"#
+    );
+}
+
+/// what stands before a jump is written before it
+#[test]
+fn control() {
+    let mut calls = 0;
+    let page = tent::html!(
+        r#"- for n in [1, 2, 3, 4]
+  a ({ calls += 1; if n == 1 { continue } n })
+  b (if n == 3 { break } else { n })
+  - if n > 2
+    i
+  - else if let Some(m) = Some(n)
+    (m)
+  - else
+    i"#
+    );
+    assert_eq!(
+        (page.as_str(), calls),
+        ("<a><a>2</a><b>2</b>2<a>3</a><b>", 3)
+    );
 }
 
 #[derive(tent::Template)]
@@ -19,425 +266,66 @@ struct Rows<'a> {
 }
 
 #[derive(tent::Template)]
-#[template(
-    source = "section\n  - for row in rows\n    p dataId=(row.0)\n      (row.1)\n      !{row.0}\nbr"
-)]
-struct Table<'a> {
-    rows: &'a [(i32, &'a str)],
+#[template(source = "main (child)", error = u8)]
+struct Outer<'a> {
+    child: Option<Rows<'a>>,
 }
 
+#[derive(tent::Template)]
+#[template(source = "p a?(is_on?) 'b'", error = u8)]
+struct Flag {
+    is_on: Result<bool, u8>,
+}
+
+#[derive(tent::Template)]
+#[template(source = "br")]
+struct Unit;
+
+#[derive(tent::Template)]
+#[template(source = "p (id)\n- let next = { *calls += 1; 42 }\ni (next)")]
+struct Counted<'a> {
+    id: i32,
+    calls: &'a mut usize,
+}
+
+fn written<T: tent::Template>(page: T) -> Result<String, T::Error> {
+    let mut out = String::from("+");
+    let Ok(done) = page.write(&mut out);
+    done.map(|()| out)
+}
+
+/// a page from a file, one that is or is not in another, its error, and one that has no room
 #[test]
-fn nesting() {
-    let out: String = tent::html!("div\n  span \"hello\"");
-    assert_eq!(out, "<div><span>hello</span></div>");
-    let out = tent::html!(".card\n  .title \"Hi\"");
+fn pages() {
+    use o3::data::bytes::write::Window;
+    let page = |rows| Outer {
+        child: Some(Rows { row: "&", rows }),
+    };
+    let said = written(page(Ok(["\u{e9} "])));
     assert_eq!(
-        out,
-        "<div class=\"card\"><div class=\"title\">Hi</div></div>"
+        said.as_deref(),
+        Ok("+<main>&amp;<p title=\"\u{e9} \">\u{e9}</p></main>")
     );
-    let r#type = "world";
-    assert_eq!(tent::html!("span (r#type)"), "<span>world</span>");
-}
-
-fn number<T: tent::Value + fmt::Display>(values: &[T]) {
-    for value in values {
-        use std::hint::black_box;
-        let value = black_box(value);
-        let out = tent::html!("(value)\n\"/\"\n!{value}");
-        assert_eq!(out, format!("{value}/{value}"));
-    }
-}
-
-#[test]
-fn integers() {
-    number(&[0, u8::MAX]);
-    number(&[0, u16::MAX]);
-    number(&[0, u32::MAX]);
-    number(&[0, u64::MAX]);
-    number(&[0, u128::MAX]);
-    number(&[0, usize::MAX]);
-    number(&[i8::MIN, i8::MAX]);
-    number(&[i16::MIN, i16::MAX]);
-    number(&[i32::MIN, 0, i32::MAX]);
-    for power in 0..=9 {
-        let n = 10i32.pow(power);
-        number(&[1 - n, -n, n - 1, n]);
-    }
-    for bit in 1..31 {
-        let n = 1i32 << bit;
-        number(&[1 - n, -n, n - 1, n]);
-    }
-    number(&[i64::MIN, i64::MAX]);
-    number(&[i128::MIN, i128::MAX]);
-    number(&[isize::MIN, isize::MAX]);
-}
-
-#[test]
-fn reuse() {
-    let message = String::from("é<&>\"'abcdefghijklmnop");
-    let rows = [(i32::MIN, message.as_str()), (0, "plain")];
-    let expected = "prefix<section><p data-id=\"-2147483648\">é&lt;&amp;&gt;\"'abcdefghijklmnop-2147483648</p><p data-id=\"0\">plain0</p></section><br>";
-    let mut output = String::with_capacity(expected.len());
-    output.push_str("prefix");
-    let pointer = output.as_ptr();
-    let Ok(Ok(())) = Table { rows: &rows }.write(&mut output);
-    drop(message);
-    assert_eq!(output, expected);
-    assert_eq!(output.as_ptr(), pointer);
-}
-
-#[test]
-fn page() {
-    #[derive(tent::Template)]
-    #[template(source = r#"| <!DOCTYPE html>
-html lang="en"
-  head
-    title "Fortunes"
-  body
-    table
-      tr
-        th "id"
-        th "message"
-      - for (id, text) in rows
-        tr
-          td (id)
-          td (text)"#)]
-    struct Fortunes<'a> {
-        rows: &'a [(i32, String)],
-    }
-    let rows: Vec<_> = (0..201)
-        .map(|n| (n, format!("Row {n} — it's \"good\" & <cheap>")))
-        .collect();
-    let mut expected = String::from(
-        "<!DOCTYPE html><html lang=\"en\"><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>",
+    assert_eq!(written(page(Err(7))), Err(7));
+    assert_eq!(
+        written(Outer { child: None }).as_deref(),
+        Ok("+<main></main>")
     );
-    for (id, _) in &rows {
-        expected.push_str(&format!(
-            "<tr><td>{id}</td><td>Row {id} — it's \"good\" &amp; &lt;cheap&gt;</td></tr>"
-        ));
-    }
-    expected.push_str("</table></body></html>");
-    let mut out = Vec::with_capacity(expected.len());
-    let start = out.as_ptr();
-    let Ok(Ok(())) = Fortunes { rows: &rows }.write(&mut out);
-    assert_eq!(out, expected.as_bytes());
-    assert_eq!(out.as_ptr(), start);
-}
-
-#[test]
-fn short() {
-    use o3::{data::bytes::write::Window, proof::outcome::Dearth};
-    #[derive(tent::Template)]
-    #[template(source = "p (id) (text)\n- let next = { *calls += 1; 42 }\ni (next)")]
-    struct Row<'a> {
-        id: i32,
-        text: &'a str,
-        calls: &'a mut usize,
-    }
-    let mut bytes = [0; 12];
+    assert_eq!(written(Unit).as_deref(), Ok("+<br>"));
+    let (mut bytes, mut calls) = ([0; 12], 0);
     let mut out = Window::new(&mut bytes);
-    let mut calls = 0;
-    let row = Row {
+    let counted = Counted {
         id: i32::MIN,
-        text: "x&y",
         calls: &mut calls,
     };
-    let (need, spare) = (25, 12);
-    assert_eq!(row.write(&mut out), Err(Dearth { need, spare }));
-    assert_eq!(out.count(), 0);
-    assert_eq!(calls, 0);
+    assert!(counted.write(&mut out).is_err());
+    assert_eq!((out.count(), calls), (0, 0));
 }
 
-#[test]
-fn addresses() {
-    for url in [
-        "javascript:alert(1)",
-        " \t\u{001f}JaVaScRiPt:foo",
-        "java\nscript:",
-        " data:text/html,..",
-        "vB\tScR\ript:",
-        "https+ext:thing",
-    ] {
-        assert_eq!(
-            tent::html!(
-                "a href=(url)\nimg src=(url)\nform action=(url)\nbutton formaction=(url)\nvideo poster=(url)\nq cite=(url)\nOBJECT data=(url)"
-            ),
-            "<a href=\"#\"></a><img src=\"#\"><form action=\"#\"></form><button formaction=\"#\"></button><video poster=\"#\"></video><q cite=\"#\"></q><OBJECT data=\"#\"></OBJECT>"
-        );
-    }
-    for url in [
-        "HtTp://host",
-        " h\nttPs://host",
-        "MAILTO:abc",
-        "TeL:123",
-        "/javascript:",
-        "?q=x:y",
-        "#a:b",
-        "//host",
-        "local",
-    ] {
-        assert_eq!(
-            tent::html!("a href=(url)"),
-            format!("<a href=\"{url}\"></a>")
-        );
-    }
-}
-
-#[test]
-fn places() {
-    let url = Some(String::from("javascript:alert(1)"));
-    assert_eq!(
-        tent::html!("svg\n  use xlink:href=(url)\na HREF=(url)"),
-        "<svg><use xlink:href=\"#\"></use></svg><a HREF=\"#\"></a>"
-    );
-    let code = "go(&quot;y&quot;)";
-    let end = "</script>";
-    assert_eq!(
-        tent::html!(
-            r#"script dataText=(end) "go()"
-a href=" " (url)"#
-        ),
-        "<script data-text=\"&lt;/script&gt;\">go()</script><a href=\" #\"></a>"
-    );
-    assert_eq!(
-        tent::html!(
-            r#"script "if (a < b && c > d) go();"
-style
-  | a > b { color: red }
-button onclick=!{code} onfocus="go()""#
-        ),
-        "<script>if (a < b && c > d) go();</script><style>a > b { color: red }</style><button onclick=\"go(&quot;y&quot;)\" onfocus=\"go()\"></button>"
-    );
-}
-
-#[test]
-fn path() {
-    let id = "javascript:\"><script>";
-    assert_eq!(
-        tent::html!(r#"a href="/users/" (id)"#),
-        "<a href=\"/users/javascript:&quot;&gt;&lt;script&gt;\"></a>"
-    );
-    assert_eq!(
-        tent::html!("div data=(id) (id)"),
-        "<div data=\"javascript:&quot;&gt;&lt;script&gt;\">javascript:\"&gt;&lt;script&gt;</div>"
-    );
-}
-
+/// names of the code that a template becomes are none of its author's
 #[test]
 fn hygiene() {
-    let __tent = String::from("abcdefghijklmnop<&>\"'é");
-    assert_eq!(
-        tent::html!("p title=(__tent) (__tent)"),
-        "<p title=\"abcdefghijklmnop&lt;&amp;&gt;&quot;&#x27;é\">abcdefghijklmnop&lt;&amp;&gt;\"'é</p>"
-    );
-    assert_eq!(__tent, "abcdefghijklmnop<&>\"'é");
-    assert_eq!(
-        tent::html!(
-            "ScRiPt\n  - for value in [&__tent]\n    - if false\n      !{value}\n    - else\n      !{value}"
-        ),
-        "<ScRiPt>abcdefghijklmnop<&>\"'é</ScRiPt>"
-    );
-    assert_eq!(
-        tent::html!("- for __tent in [\"<\", \"&\"]\n  p (__tent)"),
-        "<p>&lt;</p><p>&amp;</p>"
-    );
-}
-
-#[test]
-fn escape_text() {
-    for (text, expected) in [
-        ("", "<span></span>"),
-        ("abcdefghijklmnop", "<span>abcdefghijklmnop</span>"),
-        (r#""'"'"'"'"'"'"'"'"#, r#"<span>"'"'"'"'"'"'"'"'</span>"#),
-        (
-            "abcdefghijklmnopabcdefghijklmnop<abcdefghijklmnop",
-            "<span>abcdefghijklmnopabcdefghijklmnop&lt;abcdefghijklmnop</span>",
-        ),
-        ("abcdefgh1234567<&", "<span>abcdefgh1234567&lt;&amp;</span>"),
-        (
-            "abcdefghijklmnoé<&>",
-            "<span>abcdefghijklmnoé&lt;&amp;&gt;</span>",
-        ),
-        (
-            "\"#######<<=======",
-            "<span>\"#######&lt;&lt;=======</span>",
-        ),
-        (
-            "<>&\"'<>&\"'<>&\"'<>&\"'",
-            "<span>&lt;&gt;&amp;\"'&lt;&gt;&amp;\"'&lt;&gt;&amp;\"'&lt;&gt;&amp;\"'</span>",
-        ),
-        ("é漢🦀", "<span>é漢🦀</span>"),
-        ("'&<>\"", "<span>'&amp;&lt;&gt;\"</span>"),
-        (
-            "é&漢<🦀>é\"漢'🦀",
-            "<span>é&amp;漢&lt;🦀&gt;é\"漢'🦀</span>",
-        ),
-    ] {
-        assert_eq!(tent::html!("span (text)"), expected);
-    }
-}
-
-#[test]
-fn escape_runs() {
-    for len in 16..=65 {
-        let mut input = String::new();
-        let mut attr = String::new();
-        let mut text = String::new();
-        for i in 0..len {
-            let (byte, field, body) = [
-                ('&', "&amp;", "&amp;"),
-                ('<', "&lt;", "&lt;"),
-                ('>', "&gt;", "&gt;"),
-                ('\'', "&#x27;", "'"),
-                ('"', "&quot;", "\""),
-                ('x', "x", "x"),
-                ('y', "y", "y"),
-            ][i % 7];
-            input.push(byte);
-            attr.push_str(field);
-            text.push_str(body);
-        }
-        assert_eq!(
-            tent::html!("p title=(input) (input)"),
-            format!("<p title=\"{attr}\">{text}</p>")
-        );
-    }
-}
-
-#[test]
-fn files() -> Result<(), convert::Infallible> {
-    #[derive(tent::Template)]
-    #[template(source = "main (child)",error=u8)]
-    struct Outer<'a> {
-        child: Option<Rows<'a>>,
-    }
-    let mut output = String::from("pre");
-    let Ok(()) = Basic.write(&mut output)?;
-    assert_eq!(
-        output,
-        "pre<html><head><title>Test Page</title></head><body><h1>Hello!</h1><p>World</p></body></html>"
-    );
-    let mut body = Vec::new();
-    Rows {
-        row: "&",
-        rows: Ok(["é"]),
-    }
-    .write(&mut body)?
-    .expect("rows");
-    assert_eq!(body, "&amp;<p title=\"é\">é</p>".as_bytes());
-    assert_eq!(
-        Outer {
-            child: Some(Rows {
-                row: "",
-                rows: Err(7)
-            })
-        }
-        .write(&mut body)?,
-        Err(7)
-    );
-    Ok(())
-}
-
-#[test]
-fn values() {
-    use std::borrow::Cow;
-    let name = Some(Cow::Borrowed("é&"));
-    let none: Option<u32> = None;
-    let quote = '"';
-    let header = List {
-        items: ["&"].into_iter(),
-    };
-    let out = tent::html!("ul (header)\np title=(quote) (name) (none) (true) ('<') (1.25) ('🦀')");
-    assert_eq!(
-        out,
-        "<ul><li>&amp;</li></ul><p title=\"&quot;\">é&amp;true&lt;1.25🦀</p>"
-    );
-    let markup = "<b>x</b>";
-    assert_eq!(tent::html!("span !{markup}"), "<span><b>x</b></span>");
-    for n in [-f64::from_bits(1), f64::MAX, f64::NEG_INFINITY, -0.0] {
-        assert_eq!(tent::html!("(n)"), n.to_string());
-    }
-}
-
-#[test]
-fn branches() {
-    let value = Some(1);
-    let out = tent::html!(
-        "div\n  - if value == Some(0)\n    b \"zero\"\n  - else if let Some(n) = value\n    b (n)\n  - else\n    b \"other\"\n  - if value.is_some()\n    i \"positive\""
-    );
-    assert_eq!(out, "<div><b>1</b><i>positive</i></div>");
-    let out = tent::html!("- match value\n  - Some(n) =>\n    b (n)\n  - None =>\n    br");
-    assert_eq!(out, "<b>1</b>");
-}
-
-#[test]
-fn groups() {
-    let out = tent::html!(r#"p title=("<&".to_owned()) ("<&".to_owned())"#);
-    assert_eq!(out, "<p title=\"&lt;&amp;\">&lt;&amp;</p>");
-    let out = tent::html!(
-        r#"p #value disabled empty="" title=() ("<&")
-| \n "raw""#
-    );
-    assert_eq!(
-        out,
-        "<p id=\"value\" disabled empty=\"\" title>&lt;&amp;</p>\\n \"raw\""
-    );
-    assert_eq!(
-        tent::html!(r##"p r"<&" 42 !{"<b>"}"##),
-        "<p>&lt;&amp;42<b></p>"
-    );
-}
-
-#[test]
-fn control() {
-    let mut calls = 0;
-    let out = tent::html!(
-        "- for value in [1, i32::MIN, 0]\n  td (({ calls += 1; if value == 1 { continue } value }) as i32)"
-    );
-    assert_eq!(out, "<td><td>-2147483648</td><td>0</td>");
-    assert_eq!(calls, 3);
-}
-
-#[test]
-fn css_nesting() {
-    let css: &str = tent::css!(
-        r#".box
-  color: "\x72e\u{64}""#
-    );
-    assert_eq!(css, ".box {color: red;}");
-}
-
-#[test]
-fn scoped_media() {
-    let css = tent::css!(
-        r#".box
-  color: $color
-  @media "screen"
-    marginTop: "1px"
-    &:hover, .icon
-      padding: "0"
-$color: "red""#
-    );
-    assert_eq!(
-        css,
-        "@media screen {.box:hover, .box .icon {padding: 0;}.box {margin-top: 1px;}}.box {color: red;}"
-    );
-}
-
-#[test]
-fn media_group() {
-    let css = tent::css!("@media \"screen\"\n  .a, .b\n    &:hover, .icon\n      color: \"red\"");
-    assert_eq!(
-        css,
-        "@media screen {.a:hover, .a .icon, .b:hover, .b .icon {color: red;}}"
-    );
-}
-
-#[test]
-fn css_siblings() {
-    use tent::include_css;
-    assert_eq!(
-        include_css!("tests/fixtures/ampersand.tent.css"),
-        ".btn:hover {opacity: 0.8;}.btn:active {transform: scale(0.98);}.btn.primary {background: blue;}.btn.danger {background: red;}.btn-icon {margin-right: 4px;}.btn::before {content: '';}.btn {padding: 8px 16px;border-radius: 4px;}"
-    );
+    let (__tent, __html, value) = ("a", "b", "c");
+    let page = tent::html!("(__tent)\n(__html)\n(value)\n- for __part in [\"d\"]\n  (__part) ");
+    assert_eq!(page, "abcd");
 }

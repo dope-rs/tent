@@ -1,4 +1,5 @@
-use crate::html;
+use crate::{html, html::field};
+use std::mem;
 
 /// what is written in one go, as far as it is known
 pub(super) struct Run {
@@ -22,7 +23,7 @@ impl Run {
 
     pub(super) fn emit(
         mut self,
-        nodes: Vec<html::Node>,
+        nodes: Vec<html::Node<'_>>,
     ) -> Result<proc_macro2::TokenStream, String> {
         self.collect(nodes, html::Place::Text)?;
         let is_own = self.mode == html::Mode::Inline;
@@ -36,7 +37,7 @@ impl Run {
             return Ok(code);
         }
         Ok(quote::quote_spanned! {proc_macro2::Span::mixed_site()=>
-            use ::tent::{Value as _,Template as _};
+            use ::tent::{Maybe as _,Template as _,Value as _};
             let mut __html = ::std::string::String::new();
             let __tent = &mut __html;
             #code
@@ -90,162 +91,235 @@ impl Run {
         self.parts = Default::default();
     }
 
-    fn value(&mut self, expr: proc_macro2::TokenStream, set: proc_macro2::TokenStream) {
+    /// what stands in front of a value; if that may jump away, it is written before
+    fn front(&mut self, expr: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         if is_jump(expr.clone()) {
             self.flush();
         }
         self.text();
-        let prefix = if self.parts.is_empty() {
+        if self.parts.is_empty() {
             quote::quote!("")
         } else {
-            use std::mem::take;
-            take(&mut self.parts)
-        };
+            mem::take(&mut self.parts)
+        }
+    }
+
+    fn step(&mut self, call: proc_macro2::TokenStream) {
+        self.steps.push(call);
+        self.parts = quote::quote_spanned!(proc_macro2::Span::mixed_site()=>__part);
+    }
+
+    fn value(
+        &mut self,
+        front: proc_macro2::TokenStream,
+        value: proc_macro2::TokenStream,
+        set: proc_macro2::TokenStream,
+    ) {
         let site = proc_macro2::Span::mixed_site();
         let error = match self.mode {
             html::Mode::Fails => quote::quote!(Self::Error),
             _ => quote::quote!(::core::convert::Infallible),
         };
         let call = self.check(quote::quote_spanned! {site=>
-            (#expr).stitch::<{#set},_,_,#error>(#prefix,__tent,&mut ::core::default::Default::default())
+            #value.stitch::<{#set},_,_,#error>(#front,__tent,&mut ::core::default::Default::default())
         });
-        self.steps.push(match self.mode {
+        self.step(match self.mode {
             html::Mode::Fails => quote::quote!(#call?),
             _ => sure(call),
         });
-        self.parts = quote::quote_spanned!(site=>__part);
     }
 
-    fn collect(&mut self, nodes: Vec<html::Node>, place: html::Place) -> Result<(), String> {
-        let mut branch = false;
-        for node in nodes {
-            let mut next = false;
-            match node {
-                html::Node::Text(text, line) => {
-                    let start = self.text.len();
-                    self.text.push_str(&text);
-                    if let html::Place::Code(tag @ ("script" | "style")) = place {
-                        let end = if tag == "script" {
-                            "</script"
-                        } else {
-                            "</style"
-                        };
-                        if self.text.as_bytes()[start.saturating_sub(end.len() - 1)..]
-                            .windows(end.len())
-                            .any(|part| part.eq_ignore_ascii_case(end.as_bytes()))
-                        {
-                            return Err(format!(
-                                "HTML line {line}: escape the < in {end} inside {tag} text"
-                            ));
+    fn piece(
+        &mut self,
+        piece: html::Piece<'_>,
+        place: html::Place,
+        line: usize,
+    ) -> Result<(), String> {
+        let (code, set) = match piece {
+            html::Piece::Text(text) => return self.put(text, place, line),
+            html::Piece::Value(code) => (code, letters(place, line)?),
+            html::Piece::Raw(code) => (code, quote::quote!(::tent::RAW)),
+        };
+        let front = self.front(&code);
+        self.value(front, quote::quote!((#code)), set);
+        Ok(())
+    }
+
+    /// an attribute, in which a value has to be of the kind that its sign asks for
+    fn field(&mut self, field: field::Field<'_>, line: usize) -> Result<(), String> {
+        use crate::html::field::Form;
+        let name = field.name;
+        let site = proc_macro2::Span::mixed_site();
+        match field.form {
+            Form::Bare => self.text.push_str(&format!(" {name}")),
+            Form::Value(quote, pieces) => {
+                self.text.push_str(&format!(" {name}={quote}"));
+                for (piece, place) in pieces {
+                    let (code, set) = match piece {
+                        html::Piece::Text(text) => {
+                            self.text.push_str(text);
+                            continue;
                         }
-                    }
-                }
-                html::Node::Expr(expr, raw, line) => {
-                    let set = match place {
-                        _ if raw => quote::quote!(::tent::RAW),
-                        html::Place::Text => quote::quote!(::tent::TEXT),
-                        html::Place::Attr => quote::quote!(::tent::ATTR),
-                        html::Place::Url => quote::quote!(::tent::URL),
-                        html::Place::Code(name) => {
-                            return Err(format!(
-                                "HTML line {line}: for {name}, read the value from a data-.. attribute or use !{{..}} with text already safe here"
-                            ));
-                        }
+                        html::Piece::Value(code) => (code, letters(place, line)?),
+                        html::Piece::Raw(code) => (code, quote::quote!(::tent::RAW)),
                     };
-                    self.value(expr, set);
+                    let fits = fits(
+                        quote::quote!(Value),
+                        &format!(
+                            "line {line}: `{name}=` takes a text or a number, and `{{Self}}` is neither"
+                        ),
+                        &format!(
+                            "`{name}?(..)` is there or not, and a word is a text: `(if .. {{{{ \"true\" }}}} else {{{{ \"false\" }}}})`"
+                        ),
+                    );
+                    let front = self.front(&code);
+                    self.value(front, quote::quote!(#fits(&(#code))), set);
                 }
+                self.text.push(quote);
+            }
+            Form::Maybe(code, place) => {
+                let set = letters(place, line)?;
+                let fits = fits(
+                    quote::quote!(Maybe),
+                    &format!(
+                        "line {line}: `{name}?(..)` takes a `bool`, or an `Option` of a text or a number, and `{{Self}}` is neither"
+                    ),
+                    &format!("a value that is always there stands behind `{name}=`"),
+                );
+                let front = self.front(&code);
+                let bare = constant(&format!(" {name}"));
+                let open = constant(&format!(" {name}=\""));
+                self.step(quote::quote_spanned! {site=>
+                    (#front,#fits(&(#code)).stand::<{#set}>(#bare,#open,&mut ::core::default::Default::default()))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// a text as its author wrote it, unless it ends the element that it stands in
+    fn put(&mut self, text: &str, place: html::Place, line: usize) -> Result<(), String> {
+        let start = self.text.len();
+        self.text.push_str(text);
+        let html::Place::Code(tag) = place else {
+            return Ok(());
+        };
+        let end = format!("</{tag}");
+        let near = &self.text.as_bytes()[start.saturating_sub(end.len() - 1)..];
+        let mut parts = near.windows(end.len());
+        if parts.any(|part| part.eq_ignore_ascii_case(end.as_bytes())) {
+            return Err(format!(
+                "line {line}: escape the < in {end} inside {tag} text"
+            ));
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, nodes: Vec<html::Node<'_>>, place: html::Place) -> Result<(), String> {
+        let (mut is_if, mut is_row) = (false, false);
+        for node in nodes {
+            let (was_if, was_row) = (mem::take(&mut is_if), mem::take(&mut is_row));
+            match node {
+                html::Node::Row(text, line) => {
+                    if was_row {
+                        self.text.push('\n');
+                    }
+                    self.put(text, place, line)?;
+                    is_row = true;
+                }
+                html::Node::Piece(piece, line) => self.piece(piece, place, line)?,
                 html::Node::Let(code) => {
                     self.flush();
                     self.code.extend(quote::quote!(#code;));
                 }
-                html::Node::Block {
-                    head,
-                    line,
-                    kind,
-                    contents,
-                } => {
+                html::Node::Block(block) => {
                     use crate::html::Kind;
-                    if matches!(kind, Kind::Else | Kind::ElseIf) && !branch {
-                        return Err(format!("HTML line {line}: expected if before else"));
+                    if matches!(block.kind, Kind::Else | Kind::ElseIf) && !was_if {
+                        return Err(format!("line {}: expected if before else", block.line));
                     }
-                    next = matches!(kind, Kind::If | Kind::ElseIf);
-                    if contents.is_empty() {
-                        return Err(format!("HTML line {line}: expected an indented block"));
-                    }
-                    self.flush();
-                    let mut body = Self::new(self.mode);
-                    body.collect(contents, place)?;
-                    body.flush();
-                    let code = body.code;
-                    self.code.extend(quote::quote!(#head { #code }));
+                    is_if = matches!(block.kind, Kind::If | Kind::ElseIf);
+                    self.block(block, place)?;
                 }
-                html::Node::Element {
-                    tag,
-                    classes,
-                    props,
-                    contents,
-                } => {
-                    self.text.push('<');
-                    self.text.push_str(&tag);
-                    if !classes.is_empty() {
-                        self.text.push_str(" class=\"");
-                        self.text.push_str(&classes.join(" "));
-                        self.text.push('"');
-                    }
-                    for (name, field, parts) in props {
-                        self.text.push(' ');
-                        self.text.push_str(&name);
-                        if !parts.is_empty() {
-                            self.text.push_str("=\"");
-                            self.collect(
-                                parts,
-                                if matches!(place, html::Place::Code(_)) {
-                                    place
-                                } else {
-                                    field
-                                },
-                            )?;
-                            self.text.push('"');
-                        }
-                    }
-                    self.text.push('>');
-                    if matches!(
-                        tag.as_str(),
-                        "area"
-                            | "base"
-                            | "br"
-                            | "col"
-                            | "embed"
-                            | "hr"
-                            | "img"
-                            | "input"
-                            | "link"
-                            | "meta"
-                            | "param"
-                            | "source"
-                            | "track"
-                            | "wbr"
-                    ) {
-                        continue;
-                    }
-                    let body = match tag.to_ascii_lowercase().as_str() {
-                        _ if matches!(place, html::Place::Code(_)) => place,
-                        "script" => html::Place::Code("script"),
-                        "style" => html::Place::Code("style"),
-                        "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext"
-                        | "textarea" | "title" => html::Place::Attr,
-                        _ => place,
-                    };
-                    self.collect(contents, body)?;
-                    self.text.push_str("</");
-                    self.text.push_str(&tag);
-                    self.text.push('>');
-                }
+                html::Node::Element(element) => self.element(element, place)?,
             }
-            branch = next;
         }
         Ok(())
     }
+
+    fn block(&mut self, block: html::Block<'_>, place: html::Place) -> Result<(), String> {
+        if block.contents.is_empty() {
+            return Err(format!("line {}: expected an indented block", block.line));
+        }
+        self.flush();
+        let mut body = Self::new(self.mode);
+        body.collect(block.contents, place)?;
+        body.flush();
+        let (head, code) = (block.head, body.code);
+        self.code.extend(quote::quote!(#head { #code }));
+        Ok(())
+    }
+
+    fn element(&mut self, element: html::Element<'_>, place: html::Place) -> Result<(), String> {
+        use crate::html::is_void;
+        let html::Element {
+            line,
+            tag,
+            fields,
+            contents,
+        } = element;
+        if let html::Place::Code(name) = place {
+            return Err(format!(
+                "line {line}: {name} holds text alone, which stands behind |"
+            ));
+        }
+        self.text.push('<');
+        self.text.push_str(tag);
+        for field in fields {
+            self.field(field, line)?;
+        }
+        self.text.push('>');
+        if is_void(tag) {
+            return Ok(());
+        }
+        let inner = match tag.to_ascii_lowercase().as_str() {
+            "script" => html::Place::Code("script"),
+            "style" => html::Place::Code("style"),
+            "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext" | "textarea"
+            | "title" => html::Place::Attr,
+            _ => place,
+        };
+        self.collect(contents, inner)?;
+        self.text.push_str("</");
+        self.text.push_str(tag);
+        self.text.push('>');
+        Ok(())
+    }
+}
+
+/// which letters a value keeps in its place
+fn letters(place: html::Place, line: usize) -> Result<proc_macro2::TokenStream, String> {
+    match place {
+        html::Place::Text => Ok(quote::quote!(::tent::TEXT)),
+        html::Place::Attr => Ok(quote::quote!(::tent::ATTR)),
+        html::Place::Url => Ok(quote::quote!(::tent::URL)),
+        html::Place::Code(name) => Err(format!(
+            "line {line}: for {name}, read the value from a data-.. attribute or use !{{..}} with text already safe here"
+        )),
+    }
+}
+
+/// a function that takes values of one kind alone, and says to the author at which attribute another one stands
+fn fits(kind: proc_macro2::TokenStream, message: &str, label: &str) -> proc_macro2::TokenStream {
+    quote::quote_spanned! {proc_macro2::Span::mixed_site()=> {
+        #[diagnostic::on_unimplemented(message = #message, label = #label)]
+        trait __Fits: ::tent::#kind {}
+        #[diagnostic::do_not_recommend]
+        impl<T: ::tent::#kind + ?Sized> __Fits for T {}
+        fn __fits<T: __Fits + ?Sized>(value: &T) -> &(impl ::tent::#kind + ?Sized) {
+            value
+        }
+        __fits
+    }}
 }
 
 /// what a call gives whose error is none
